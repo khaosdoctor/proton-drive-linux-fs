@@ -111,12 +111,13 @@ sequenceDiagram
     Kernel->>FS: Release
     FS->>FS: hold the buffer for the upload delay (a rename restarts it)
     FS->>Drive: Upload(reader, size, modTime)
-    Drive->>API: create file, or a new revision on an existing one
+    Drive->>API: create a draft file, or a draft revision on an existing one
+    Drive->>API: fetch the draft's block verification code
     loop each 4 MiB block
-        Drive->>Drive: encrypt, sign, hash
-        Drive->>API: upload block
+        Drive->>Drive: encrypt, sign, hash, decrypt again to verify
+        Drive->>API: upload block with its verification token
     end
-    Drive->>API: commit revision (manifest signature, XAttr size/modTime)
+    Drive->>API: commit revision (manifest signature, XAttr size/modTime/SHA-1)
     API-->>Drive: committed link
     Drive-->>FS: uploaded node
     FS->>FS: patch the parent's cached listing in place
