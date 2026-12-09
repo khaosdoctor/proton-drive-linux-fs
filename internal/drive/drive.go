@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -380,6 +382,8 @@ func (c *Client) Children(ctx context.Context, parent *Node) ([]*Node, error) {
 		active = append(active, link)
 	}
 
+	c.fillXAttrs(ctx, active)
+
 	nodes := c.decryptNames(active, parentKR)
 	slog.Debug("listed children", "parent", parent.Link.LinkID, "count", len(nodes), logx.Elapsed(start))
 
@@ -469,7 +473,79 @@ func (c *Client) fetchNode(ctx context.Context, linkID string, parent *Node) (*N
 		return nil, err
 	}
 
-	return c.nodeFromLink(link, parent)
+	links := []proton.Link{link}
+	c.fillXAttrs(ctx, links)
+
+	return c.nodeFromLink(links[0], parent)
+}
+
+// linksBatch is how many links one POST drive/v2/volumes/{vid}/links asks for: the SDK's
+// API_NODES_BATCH_SIZE (js/src/internal/nodes/apiService.ts).
+const linksBatch = 100
+
+type linksReq struct {
+	LinkIDs []string
+}
+
+// linksRes is the part of POST drive/v2/volumes/{vid}/links fillXAttrs and draftCreateTime read. Each entry also
+// carries the rest of the link (Link, Folder, Sharing, ...), which the share-based listing already
+// gave us.
+type linksRes struct {
+	Links []struct {
+		Link struct {
+			LinkID     string
+			State      proton.LinkState
+			CreateTime int64
+		}
+		File *struct {
+			ActiveRevision *struct {
+				RevisionID string
+				XAttr      string
+			}
+		}
+	}
+}
+
+// fillXAttrs fills in the active revision's XAttr (the encrypted real size and modification time)
+// of the file links in links that came without one, in place, from Proton's volume-based link
+// metadata. Since December 2026 the share-based endpoints go-proton-api reads (folder children,
+// single link) leave the XAttr out entirely, so every file listed at its encrypted Link.Size, a
+// little too large, until an open worked out the real size from its last block.
+//
+// It costs one request per linksBatch files of a listing. A failure only logs: the listing is
+// still good, its files keep the encrypted size, and the next listing tries again. A file whose
+// revision changed between the two requests keeps no XAttr, so it never pairs the old revision's
+// size with the new one's blocks.
+func (c *Client) fillXAttrs(ctx context.Context, links []proton.Link) {
+	index := make(map[string]int)
+	ids := make([]string, 0, len(links))
+	for i, l := range links {
+		if l.Type != proton.LinkTypeFile || l.FileProperties == nil || l.FileProperties.ActiveRevision.XAttr != "" {
+			continue
+		}
+		index[l.LinkID] = i
+		ids = append(ids, l.LinkID)
+	}
+
+	for batch := range slices.Chunk(ids, linksBatch) {
+		var res linksRes
+		if err := c.doJSON(ctx, http.MethodPost, "/drive/v2/volumes/"+c.volumeID+"/links", linksReq{LinkIDs: batch}, &res); err != nil {
+			slog.Warn("loading file attributes failed, sizes stay approximate until opened", "files", len(batch), "err", err)
+			return
+		}
+
+		for _, r := range res.Links {
+			i, ok := index[r.Link.LinkID]
+			if !ok || r.File == nil || r.File.ActiveRevision == nil {
+				continue
+			}
+			rev := &links[i].FileProperties.ActiveRevision
+			if r.File.ActiveRevision.RevisionID != rev.ID {
+				continue
+			}
+			rev.XAttr = r.File.ActiveRevision.XAttr
+		}
+	}
 }
 
 // resolveFileAttrs returns the best-known size and modification time for link, preferring

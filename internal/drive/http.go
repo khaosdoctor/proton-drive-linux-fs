@@ -20,7 +20,7 @@ import (
 	"github.com/khaosdoctor/proton-drive-linux-fs/internal/logx"
 )
 
-// putClient carries putJSON's small JSON PUTs; its Timeout covers the whole exchange.
+// putClient carries doJSON's small JSON requests; its Timeout covers the whole exchange.
 var putClient = &http.Client{Timeout: 2 * time.Minute}
 
 // storageClient carries getRaw's GETs. It has no overall Timeout: a 4 MiB block on a slow link
@@ -42,7 +42,15 @@ func storageTransport() http.RoundTripper {
 // directly, sending the same headers the library sets in client.go (exec) and
 // manager_builder.go (build): x-pm-uid, an Authorization bearer token, and x-pm-appversion.
 func (c *Client) putJSON(ctx context.Context, path string, body any) error {
-	status, err := c.putJSONOnce(ctx, path, body)
+	return c.doJSON(ctx, http.MethodPut, path, body, nil)
+}
+
+// doJSON is putJSON for any method: body (nil for none) goes out as JSON, and a 2xx response is
+// decoded into out (nil to discard it). The upload path (write.go) needs it for the volume-based
+// v2 endpoints go-proton-api has no methods for. Like putJSON, it retries once after forcing a
+// token refresh on a 401.
+func (c *Client) doJSON(ctx context.Context, method, path string, body, out any) error {
+	status, err := c.doJSONOnce(ctx, method, path, body, out)
 	if status != http.StatusUnauthorized {
 		return err
 	}
@@ -53,22 +61,27 @@ func (c *Client) putJSON(ctx context.Context, path string, body any) error {
 		return err
 	}
 
-	_, err = c.putJSONOnce(ctx, path, body)
+	_, err = c.doJSONOnce(ctx, method, path, body, out)
 	return err
 }
 
-// putJSONOnce issues a single PUT attempt, returning the HTTP status code (0 on a transport
-// error) alongside any error so putJSON can tell a 401 apart from other failures.
-func (c *Client) putJSONOnce(ctx context.Context, path string, body any) (int, error) {
+// doJSONOnce issues a single attempt, returning the HTTP status code (0 on a transport error)
+// alongside any error so doJSON can tell a 401 apart from other failures.
+func (c *Client) doJSONOnce(ctx context.Context, method, path string, body, out any) (int, error) {
 	start := time.Now()
-	defer func() { slog.Debug("api call", "call", "PUT "+path, logx.Elapsed(start)) }()
+	defer func() { slog.Debug("api call", "call", method+" "+path, logx.Elapsed(start)) }()
 
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return 0, err
+	var payload []byte
+	var reqBody io.Reader
+	if body != nil {
+		var err error
+		if payload, err = json.Marshal(body); err != nil {
+			return 0, err
+		}
+		reqBody = bytes.NewReader(payload)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.apiURL+path, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, c.apiURL+path, reqBody)
 	if err != nil {
 		return 0, err
 	}
@@ -78,9 +91,11 @@ func (c *Client) putJSONOnce(ctx context.Context, path string, body any) (int, e
 	req.Header.Set("Authorization", "Bearer "+access)
 	req.Header.Set("x-pm-appversion", auth.AppVersion)
 	req.Header.Set("Accept", "application/vnd.protonmail.v1+json")
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
-	slog.Debug("api request", "method", "PUT", "path", path)
+	slog.Debug("api request", "method", method, "path", path)
 	resp, err := putClient.Do(req)
 	if err != nil {
 		return 0, err
@@ -88,13 +103,19 @@ func (c *Client) putJSONOnce(ctx context.Context, path string, body any) (int, e
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		if out == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			return resp.StatusCode, nil
+		}
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return resp.StatusCode, fmt.Errorf("%s %s: decoding response: %w", method, path, err)
+		}
 		return resp.StatusCode, nil
 	}
 
 	var apiErr proton.APIError
 	if decErr := json.NewDecoder(resp.Body).Decode(&apiErr); decErr != nil {
-		return resp.StatusCode, fmt.Errorf("PUT %s: unexpected status %d (payload keys: %s)", path, resp.StatusCode, payloadFieldLengths(payload))
+		return resp.StatusCode, fmt.Errorf("%s %s: unexpected status %d (payload keys: %s)", method, path, resp.StatusCode, payloadFieldLengths(payload))
 	}
 	apiErr.Status = resp.StatusCode
 
