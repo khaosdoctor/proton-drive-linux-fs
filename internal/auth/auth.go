@@ -22,9 +22,13 @@ import (
 // against the same host go-proton-api uses (it exposes no generic authenticated-request helper).
 const APIURL = "https://drive.proton.me/api"
 
-// AppVersion is the app-version string every request must carry.
-// ponytail: Proton rejects unknown app versions; "Other" is the fallback value to try if this one stops working.
-const AppVersion = "macos-drive@1.0.0-alpha.1+rclone"
+// AppVersion is the app-version string every request must carry. Proton's SDK rules give
+// third-party apps the form external-drive-{name}@{semver}-{channel}; borrowing a first-party
+// or another client's name (this used rclone's "macos-drive@1.0.0-alpha.1+rclone" until Proton
+// blocked it on 2026-12-08 with 422/Code 5003, "This version of the app is no longer supported")
+// is against those rules and gets the app cut off without warning.
+// ponytail: the version part is fixed, not the build's own version; bump it with releases.
+const AppVersion = "external-drive-protondrivefs@0.30.1-stable"
 
 // keyringService is the OS keyring service name the key password is stored under, keyed by username.
 const keyringService = "proton-drive-fs"
