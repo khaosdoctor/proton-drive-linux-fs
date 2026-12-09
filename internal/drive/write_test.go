@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/ProtonMail/gopenpgp/v2/crypto"
 	"github.com/ProtonMail/gopenpgp/v2/helper"
@@ -259,5 +260,141 @@ func TestDoJSONDecodes(t *testing.T) {
 	}
 	if v, ok := gotBody["IntendedUploadSize"]; !ok || v != nil {
 		t.Errorf("IntendedUploadSize = %v (present %v), want null", v, ok)
+	}
+}
+
+// draftServer fakes the draft endpoints: file and revision creation answer with conflict (a 2500
+// carrying it as Details) until a delete clears it, and the link metadata reports the conflicting
+// draft as created at draftCreated.
+type draftServer struct {
+	t            *testing.T
+	conflict     map[string]any
+	conflicts    int // how many more creations conflict; -1: every one
+	draftCreated time.Time
+
+	creates, deletes []string
+}
+
+func (s *draftServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodPost && (r.URL.Path == "/drive/v2/volumes/vol/files" || r.URL.Path == "/drive/v2/volumes/vol/files/file/revisions"):
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["ClientUID"] != "uid" {
+			s.t.Errorf("draft creation sent ClientUID %v, want uid", body["ClientUID"])
+		}
+		s.creates = append(s.creates, r.URL.Path)
+		if s.conflicts != 0 {
+			if s.conflicts > 0 {
+				s.conflicts--
+			}
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Code": 2500, "Error": "A file or folder with that name already exists", "Details": s.conflict})
+			return
+		}
+		_, _ = w.Write([]byte(`{"Code":1000,"File":{"ID":"new-link","RevisionID":"new-rev"},"Revision":{"ID":"new-rev"}}`))
+	case r.Method == http.MethodPost && r.URL.Path == "/drive/v2/volumes/vol/links":
+		_ = json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "Links": []any{
+			map[string]any{"Link": map[string]any{"LinkID": "stale", "State": 0, "CreateTime": s.draftCreated.Unix()}},
+		}})
+	case r.Method == http.MethodPost && r.URL.Path == "/drive/v2/volumes/vol/delete_multiple":
+		var body deleteLinksReq
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		s.deletes = append(s.deletes, body.LinkIDs...)
+		_, _ = w.Write([]byte(`{"Code":1001,"Responses":[{"LinkID":"stale","Response":{"Code":1000}}]}`))
+	case r.Method == http.MethodDelete && r.URL.Path == "/drive/v2/volumes/vol/files/file/revisions/draft-rev":
+		s.deletes = append(s.deletes, "draft-rev")
+		_, _ = w.Write([]byte(`{"Code":1000}`))
+	default:
+		s.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func TestPostFileDraftClearsStaleDrafts(t *testing.T) {
+	draft := func(owner string) map[string]any {
+		return map[string]any{"ConflictLinkID": "stale", "ConflictRevisionID": nil, "ConflictDraftRevisionID": "draft-rev", "ConflictDraftClientUID": owner}
+	}
+
+	tests := []struct {
+		name        string
+		conflict    map[string]any
+		conflicts   int
+		age         time.Duration
+		wantDeleted bool
+		wantErr     bool
+	}{
+		{name: "this client's draft", conflict: draft("uid"), conflicts: 1, wantDeleted: true},
+		{name: "old unattributed draft", conflict: draft(""), conflicts: 1, age: 2 * time.Hour, wantDeleted: true},
+		{name: "recent unattributed draft", conflict: draft(""), conflicts: 1, age: 10 * time.Minute, wantErr: true},
+		{name: "another client's draft", conflict: draft("someone-else"), conflicts: 1, age: 2 * time.Hour, wantErr: true},
+		{
+			name:      "committed file",
+			conflict:  map[string]any{"ConflictLinkID": "stale", "ConflictRevisionID": "rev", "ConflictDraftRevisionID": nil, "ConflictDraftClientUID": nil},
+			conflicts: 1, age: 2 * time.Hour, wantErr: true,
+		},
+		{name: "keeps conflicting", conflict: draft("uid"), conflicts: -1, wantDeleted: true, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &draftServer{t: t, conflict: tt.conflict, conflicts: tt.conflicts, draftCreated: time.Now().Add(-tt.age)}
+			server := httptest.NewServer(s)
+			defer server.Close()
+
+			c := &Client{apiURL: server.URL, volumeID: "vol", tokenSource: func() (string, string) { return "uid", "access" }}
+			res, err := c.postFileDraft(context.Background(), "a.txt", createFileReq{ClientUID: c.clientUID()})
+
+			if deleted := len(s.deletes) > 0; deleted != tt.wantDeleted {
+				t.Errorf("deleted %v, want deleted %v", s.deletes, tt.wantDeleted)
+			}
+			for _, id := range s.deletes {
+				if id != "stale" {
+					t.Errorf("deleted %q, want only the stale draft", id)
+				}
+			}
+			if tt.wantErr {
+				if _, ok := draftConflictOf(err); !ok {
+					t.Errorf("err = %v, want the 2500 conflict", err)
+				}
+				if tt.conflicts < 0 && len(s.creates) != maxDraftAttempts {
+					t.Errorf("tried %d times, want %d", len(s.creates), maxDraftAttempts)
+				}
+				return
+			}
+			if err != nil || res.File.ID != "new-link" {
+				t.Errorf("postFileDraft = %+v, %v; want the new draft", res, err)
+			}
+		})
+	}
+}
+
+func TestPostRevisionDraftClearsOwnDraft(t *testing.T) {
+	for _, tt := range []struct {
+		owner       string
+		wantDeleted bool
+	}{
+		{owner: "uid", wantDeleted: true},
+		{owner: "", wantDeleted: false},
+		{owner: "someone-else", wantDeleted: false},
+	} {
+		s := &draftServer{t: t, conflicts: 1, conflict: map[string]any{
+			"ConflictLinkID": "file", "ConflictRevisionID": "rev", "ConflictDraftRevisionID": "draft-rev", "ConflictDraftClientUID": tt.owner,
+		}}
+		server := httptest.NewServer(s)
+
+		c := &Client{apiURL: server.URL, volumeID: "vol", tokenSource: func() (string, string) { return "uid", "access" }}
+		res, err := c.postRevisionDraft(context.Background(), "a.txt", "file", createRevisionReq{CurrentRevisionID: "rev", ClientUID: c.clientUID()})
+		server.Close()
+
+		if tt.wantDeleted {
+			if err != nil || res.Revision.ID != "new-rev" || len(s.deletes) != 1 {
+				t.Errorf("owner %q: got %+v, %v, deletes %v; want the draft revision deleted and a new one", tt.owner, res, err, s.deletes)
+			}
+			continue
+		}
+		if err == nil || len(s.deletes) != 0 {
+			t.Errorf("owner %q: err %v, deletes %v; want the conflict and nothing deleted", tt.owner, err, s.deletes)
+		}
 	}
 }

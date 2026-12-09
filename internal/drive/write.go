@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -258,6 +259,7 @@ type createFileReq struct {
 	ContentKeyPacket          string
 	ContentKeyPacketSignature string
 	SignatureAddress          string
+	ClientUID                 string
 	IntendedUploadSize        *int64
 }
 
@@ -272,6 +274,7 @@ type createFileRes struct {
 // createDraftRevision and C#'s RevisionCreationRequest.
 type createRevisionReq struct {
 	CurrentRevisionID  string
+	ClientUID          string
 	IntendedUploadSize *int64
 }
 
@@ -320,12 +323,13 @@ func (c *Client) createDraft(ctx context.Context, parent *Node, name string, exi
 		return nil, err
 	}
 
-	var res createRevisionRes
 	req := createRevisionReq{
 		CurrentRevisionID:  link.FileProperties.ActiveRevision.ID,
+		ClientUID:          c.clientUID(),
 		IntendedUploadSize: intendedUploadSize(size),
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/drive/v2/volumes/"+c.volumeID+"/files/"+link.LinkID+"/revisions", req, &res); err != nil {
+	res, err := c.postRevisionDraft(ctx, name, link.LinkID, req)
+	if err != nil {
 		return nil, err
 	}
 
@@ -383,18 +387,164 @@ func (c *Client) createFile(ctx context.Context, parent *Node, name string, size
 		ContentKeyPacket:          calc.ContentKeyPacket,
 		ContentKeyPacketSignature: calc.ContentKeyPacketSignature,
 		SignatureAddress:          c.signEmail,
+		ClientUID:                 c.clientUID(),
 		IntendedUploadSize:        intendedUploadSize(size),
 	}
 
-	// ponytail: no ClientUID, so a draft a crashed upload left behind is never recognized as our
-	// own and deleted on the next try (the SDK's handleConflictError); the name then fails with
-	// 2500 until that draft is removed, as it did with the old flow.
-	var res createFileRes
-	if err := c.doJSON(ctx, http.MethodPost, "/drive/v2/volumes/"+c.volumeID+"/files", req, &res); err != nil {
+	res, err := c.postFileDraft(ctx, name, req)
+	if err != nil {
 		return nil, err
 	}
 
 	return &revisionDraft{linkID: res.File.ID, revisionID: res.File.RevisionID, newFile: true, nodeKR: nodeKR, sessionKey: sessionKey}, nil
+}
+
+// clientUID is the ClientUID this client stamps on the drafts it creates: the API session's UID,
+// as proton-drive-rs uses its session ID. It stays the same across restarts until the next login,
+// so a draft an interrupted upload left behind is recognized as this client's own on the next
+// try.
+func (c *Client) clientUID() string {
+	uid, _ := c.tokenSource()
+	return uid
+}
+
+// maxDraftAttempts bounds how often postFileDraft and postRevisionDraft create a draft, clearing
+// a stale draft in the way between attempts (proton-drive-rs's MAX_DRAFT_ATTEMPTS).
+const maxDraftAttempts = 3
+
+// staleDraftAge is how old a draft that names no client has to be before postFileDraft deletes
+// it. Its owner is unknown, so it might be another app's upload still in progress; one that old
+// is taken as abandoned.
+const staleDraftAge = time.Hour
+
+// draftConflict is the Details of a 2500 ("A file or folder with that name already exists") from
+// draft creation: the SDK's handleConflictError and C#'s RevisionConflict. A committed file has a
+// ConflictRevisionID; a draft that never got committed has only a ConflictDraftRevisionID, plus
+// the ClientUID of the client that created it, when that client sent one.
+type draftConflict struct {
+	ConflictLinkID          string
+	ConflictRevisionID      string
+	ConflictDraftRevisionID string
+	ConflictDraftClientUID  string
+}
+
+// draftConflictOf returns err's conflict details when err is a 2500 that carries them.
+func draftConflictOf(err error) (draftConflict, bool) {
+	apiErr, ok := asAPIError(err)
+	if !ok || apiErr.Code != proton.AFileOrFolderNameExist || apiErr.Details == nil {
+		return draftConflict{}, false
+	}
+
+	raw, err := json.Marshal(apiErr.Details)
+	if err != nil {
+		return draftConflict{}, false
+	}
+
+	var conflict draftConflict
+	if err := json.Unmarshal(raw, &conflict); err != nil {
+		return draftConflict{}, false
+	}
+	return conflict, true
+}
+
+// postFileDraft creates a new file's draft. When the name is taken by a draft that was never
+// committed, and that draft is this client's own (an upload interrupted before its commit) or an
+// unattributed one older than staleDraftAge (an older proton-drive-fs sent no ClientUID, and its
+// uploads failed at the block step from 2026-12-08 on, each leaving its draft behind), it deletes
+// that draft and tries again, as the SDK's createDraftOnAPI and proton-drive-rs do. A committed
+// file of that name, or another client's draft, stays a conflict and the 2500 is returned as is.
+func (c *Client) postFileDraft(ctx context.Context, name string, req createFileReq) (createFileRes, error) {
+	for attempt := 1; ; attempt++ {
+		var res createFileRes
+		err := c.doJSON(ctx, http.MethodPost, "/drive/v2/volumes/"+c.volumeID+"/files", req, &res)
+		if err == nil {
+			return res, nil
+		}
+
+		conflict, ok := draftConflictOf(err)
+		if !ok || attempt == maxDraftAttempts || !c.staleFileDraft(ctx, name, conflict) {
+			return createFileRes{}, err
+		}
+
+		if delErr := c.deleteDraftLink(ctx, conflict.ConflictLinkID); delErr != nil {
+			slog.Warn("deleting stale upload draft failed", "path", name, "link", conflict.ConflictLinkID, "err", delErr)
+			return createFileRes{}, err
+		}
+	}
+}
+
+// staleFileDraft reports whether the draft named in conflict may be deleted to make way for a new
+// upload of name, logging why or why not.
+func (c *Client) staleFileDraft(ctx context.Context, name string, conflict draftConflict) bool {
+	switch {
+	case conflict.ConflictRevisionID != "" || conflict.ConflictDraftRevisionID == "" || conflict.ConflictLinkID == "":
+		// A committed file (or a folder): a real name collision.
+		return false
+	case conflict.ConflictDraftClientUID == c.clientUID():
+		slog.Warn("deleting this client's stale upload draft, then retrying", "path", name, "link", conflict.ConflictLinkID)
+		return true
+	case conflict.ConflictDraftClientUID != "":
+		slog.Info("name taken by another client's upload draft", "path", name, "link", conflict.ConflictLinkID)
+		return false
+	}
+
+	created, ok := c.draftCreateTime(ctx, conflict.ConflictLinkID)
+	if !ok {
+		slog.Info("name taken by an upload draft of unknown age", "path", name, "link", conflict.ConflictLinkID)
+		return false
+	}
+	age := time.Since(created)
+	if age < staleDraftAge {
+		slog.Info("name taken by a recent upload draft of unknown owner", "path", name, "link", conflict.ConflictLinkID, "age", age.Round(time.Second))
+		return false
+	}
+	slog.Warn("deleting an abandoned upload draft of unknown owner, then retrying", "path", name, "link", conflict.ConflictLinkID, "age", age.Round(time.Second))
+	return true
+}
+
+// draftCreateTime reads when linkID was created from the volume-based link metadata, and only for
+// a link still in the draft state.
+func (c *Client) draftCreateTime(ctx context.Context, linkID string) (time.Time, bool) {
+	var res linksRes
+	if err := c.doJSON(ctx, http.MethodPost, "/drive/v2/volumes/"+c.volumeID+"/links", linksReq{LinkIDs: []string{linkID}}, &res); err != nil {
+		slog.Warn("reading upload draft metadata failed", "link", linkID, "err", err)
+		return time.Time{}, false
+	}
+
+	for _, l := range res.Links {
+		if l.Link.LinkID == linkID && l.Link.State == proton.LinkStateDraft && l.Link.CreateTime > 0 {
+			return time.Unix(l.Link.CreateTime, 0), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// postRevisionDraft creates a draft revision on an existing file. A draft revision this client
+// left behind is deleted and the creation tried again (the C# SDK's NewRevisionDraftProvider,
+// proton-drive-rs's create_revision_draft); any other draft revision stays in the way.
+// ponytail: unlike postFileDraft, an old unattributed draft revision is not cleared, which would
+// need the revision's age from its file's revision list; the old flow's own cleanup deleted the
+// draft revisions of failed uploads, so it left none behind.
+func (c *Client) postRevisionDraft(ctx context.Context, name, linkID string, req createRevisionReq) (createRevisionRes, error) {
+	path := "/drive/v2/volumes/" + c.volumeID + "/files/" + linkID + "/revisions"
+	for attempt := 1; ; attempt++ {
+		var res createRevisionRes
+		err := c.doJSON(ctx, http.MethodPost, path, req, &res)
+		if err == nil {
+			return res, nil
+		}
+
+		conflict, ok := draftConflictOf(err)
+		if !ok || attempt == maxDraftAttempts || conflict.ConflictDraftRevisionID == "" || conflict.ConflictDraftClientUID != c.clientUID() {
+			return createRevisionRes{}, err
+		}
+
+		slog.Warn("deleting this client's stale draft revision, then retrying", "path", name, "link", linkID)
+		if delErr := c.doJSON(ctx, http.MethodDelete, path+"/"+conflict.ConflictDraftRevisionID, nil, nil); delErr != nil {
+			slog.Warn("deleting stale draft revision failed", "path", name, "link", linkID, "err", delErr)
+			return createRevisionRes{}, err
+		}
+	}
 }
 
 type verificationRes struct {
@@ -678,16 +828,24 @@ func (c *Client) deleteDraft(ctx context.Context, d *revisionDraft) {
 		return
 	}
 
-	var res deleteLinksRes
-	if err := c.doJSON(ctx, http.MethodPost, "/drive/v2/volumes/"+c.volumeID+"/delete_multiple", deleteLinksReq{LinkIDs: []string{d.linkID}}, &res); err != nil {
+	if err := c.deleteDraftLink(ctx, d.linkID); err != nil {
 		slog.Warn("cleanup after failed upload failed", "link", d.linkID, "err", err)
-		return
+	}
+}
+
+// deleteDraftLink deletes the draft file link linkID for good: the SDK's deleteDraft.
+func (c *Client) deleteDraftLink(ctx context.Context, linkID string) error {
+	var res deleteLinksRes
+	if err := c.doJSON(ctx, http.MethodPost, "/drive/v2/volumes/"+c.volumeID+"/delete_multiple", deleteLinksReq{LinkIDs: []string{linkID}}, &res); err != nil {
+		return err
 	}
 	for _, r := range res.Responses {
 		if r.Response.Code != proton.SuccessCode {
-			slog.Warn("cleanup after failed upload failed", "link", d.linkID, "code", r.Response.Code, "err", r.Response.Message)
+			r.Response.Status = http.StatusOK
+			return r.Response
 		}
 	}
+	return nil
 }
 
 // blockManifest concatenates block digests in upload order to build the plaintext that gets

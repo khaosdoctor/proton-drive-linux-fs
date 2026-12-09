@@ -487,13 +487,15 @@ type linksReq struct {
 	LinkIDs []string
 }
 
-// linksRes is the part of POST drive/v2/volumes/{vid}/links fillXAttrs reads. Each entry also
+// linksRes is the part of POST drive/v2/volumes/{vid}/links fillXAttrs and draftCreateTime read. Each entry also
 // carries the rest of the link (Link, Folder, Sharing, ...), which the share-based listing already
 // gave us.
 type linksRes struct {
 	Links []struct {
 		Link struct {
-			LinkID string
+			LinkID     string
+			State      proton.LinkState
+			CreateTime int64
 		}
 		File *struct {
 			ActiveRevision *struct {
